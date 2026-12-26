@@ -28,6 +28,7 @@ import {
 import CopyButton from '../components/CopyButton';
 import { SkeletonProductCard } from '../components/Skeleton';
 import { useToast } from '../components/Toast';
+import { searchProducts, countSold, topSellers } from '../utils/productSearch';
 
 export default function QuickSale() {
   const toast = useToast();
@@ -47,7 +48,10 @@ export default function QuickSale() {
   const [spinning, setSpinning] = useState(false);
   const [wheelRotation, setWheelRotation] = useState(0);
 
+  const [soldCounts, setSoldCounts] = useState({});
   const receiptRef = useRef(null);
+  const searchRef = useRef(null);
+  const loadedGroupRef = useRef(null);
 
   useEffect(() => {
     fetchInventory();
@@ -58,14 +62,31 @@ export default function QuickSale() {
   async function fetchInventory() {
     const groupId = localStorage.getItem('selectedGroupId');
     if (!groupId) return;
-    setLoading(true);
-    const { data } = await supabase
+    // Placeholders only on first load or branch switch, not on the stock refresh after each bill
+    if (loadedGroupRef.current !== groupId) setLoading(true);
+    fetchSoldCounts(groupId);
+    const { data, error } = await supabase
       .from('inventory')
       .select('*')
       .eq('group_id', groupId)
       .order('name');
-    setItems(data || []);
+    if (!error) {
+      setItems(data || []);
+      loadedGroupRef.current = groupId;
+    } else if (loadedGroupRef.current !== groupId) {
+      setItems([]);
+    }
     setLoading(false);
+  }
+
+  async function fetchSoldCounts(groupId) {
+    const { data } = await supabase
+      .from('bills')
+      .select('items')
+      .eq('group_id', groupId)
+      .order('created_at', { ascending: false })
+      .limit(300);
+    setSoldCounts(countSold(data || []));
   }
 
   const addToBill = (item) => {
@@ -121,7 +142,6 @@ export default function QuickSale() {
     try {
       const invoiceNumber = `INV-${Date.now().toString().slice(-6)}`;
       const groupId = localStorage.getItem('selectedGroupId');
-      const printerMode = localStorage.getItem('printerMode') || 'ble';
 
       const { error } = await supabase.from('bills').insert([
         {
@@ -160,6 +180,10 @@ export default function QuickSale() {
         .eq('group_id', groupId)
         .maybeSingle();
 
+      // The saved branch setting wins; this device's copy is only a fallback
+      const printerMode = business?.printer_mode || localStorage.getItem('printerMode') || 'ble';
+      const isDigitalOnly = printerMode === 'digital';
+
       const storedLocalLogo = (groupId ? localStorage.getItem(`receiptLogo_${groupId}`) : null) || localStorage.getItem('receiptLogo') || '';
       const effectiveLogo =
         (storedLocalLogo && storedLocalLogo.startsWith('data:'))
@@ -187,10 +211,13 @@ export default function QuickSale() {
         business: { ...(business || {}), logo_url: effectiveLogo },
         subtotal: rawTotalAmount,
         discount: finalDiscountValue,
-        logoUrl: effectiveLogo
+        logoUrl: effectiveLogo,
+        isDigitalOnly
       };
 
-      if (isPrinterConnected() || printerMode === 'ble') {
+      if (isDigitalOnly) {
+        // No printing: the on-screen slip below is the receipt
+      } else if (isPrinterConnected() || printerMode === 'ble') {
         sendToPrinter(printedBill, effectiveLogo).then((sentOk) => {
           if (!sentOk) {
             printFormattedReceipt({
@@ -218,9 +245,9 @@ export default function QuickSale() {
         });
       }
 
-      toast.success(`Bill #${invoiceNumber} printed!`);
+      toast.success(`Bill #${invoiceNumber} ${isDigitalOnly ? 'saved' : 'printed'}!`);
       // Open the optional Food Counter Token dialog
-      setModalSlipView('token');
+      setModalSlipView(isDigitalOnly ? 'bill' : 'token');
       setLastBill(billSnapshot);
     } catch (err) {
       toast.error('Checkout failed: ' + err.message);
@@ -261,10 +288,48 @@ export default function QuickSale() {
     }, 4000);
   };
 
-  // Filtered products
-  const filteredItems = items.filter((item) =>
-    item.name.toLowerCase().includes(searchQuery.toLowerCase().trim())
-  );
+  const filteredItems = searchProducts(items, searchQuery, soldCounts);
+  const frequentItems = searchQuery.trim() ? [] : topSellers(items, soldCounts);
+
+  const handleSearchKeyDown = (e) => {
+    if (e.key !== 'Enter' || e.nativeEvent.isComposing || !searchQuery.trim()) return;
+    e.preventDefault();
+    const match = filteredItems.find((item) => item.stock > 0);
+    if (!match) {
+      toast.warning(filteredItems.length ? 'Out of stock' : 'No matching product');
+      return;
+    }
+    addToBill(match);
+    setSearchQuery('');
+  };
+
+  const renderTile = (item) => {
+    const isOutOfStock = item.stock <= 0;
+    const inCart = billItems.find((i) => i.id === item.id)?.qty;
+    return (
+      <div
+        key={item.id}
+        onClick={() => !isOutOfStock && addToBill(item)}
+        className={`product-card ${isOutOfStock ? 'out-of-stock' : ''} ${inCart ? 'in-cart' : ''}`}
+        style={{ opacity: isOutOfStock ? 0.55 : 1, cursor: isOutOfStock ? 'not-allowed' : 'pointer' }}
+      >
+        {inCart && <span className="product-qty-badge">{inCart}</span>}
+        <div className="product-name">{item.name}</div>
+        <div style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span className="product-price tabular-nums">₹{item.price}</span>
+          <span
+            style={{
+              fontSize: '10px',
+              fontWeight: 700,
+              color: isOutOfStock ? 'var(--danger)' : item.stock <= 5 ? 'var(--warning)' : 'var(--text-dim)'
+            }}
+          >
+            {isOutOfStock ? 'Out' : `${item.stock} left`}
+          </span>
+        </div>
+      </div>
+    );
+  };
 
   const renderCart = () => (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
@@ -461,9 +526,14 @@ export default function QuickSale() {
         <div style={{ position: 'relative', width: '100%', maxWidth: '320px' }}>
           <SearchIcon size={16} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)', pointerEvents: 'none' }} />
           <input
+            ref={searchRef}
             type="text"
             className="input-v2"
-            placeholder="Search catalog..."
+            placeholder="Search name or initials (pbm)"
+            enterKeyHint="done"
+            autoComplete="off"
+            autoFocus={window.matchMedia('(pointer: fine)').matches}
+            onKeyDown={handleSearchKeyDown}
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             style={{ paddingLeft: '36px', height: '42px', fontSize: '13.5px' }}
@@ -501,36 +571,16 @@ export default function QuickSale() {
               </p>
             </div>
           ) : (
-            <div className="pos-grid">
-              {filteredItems.map((item) => {
-                const isOutOfStock = item.stock <= 0;
-                return (
-                  <div
-                    key={item.id}
-                    onClick={() => !isOutOfStock && addToBill(item)}
-                    className={`product-card ${isOutOfStock ? 'out-of-stock' : ''}`}
-                    style={{ opacity: isOutOfStock ? 0.55 : 1, cursor: isOutOfStock ? 'not-allowed' : 'pointer' }}
-                  >
-                    <div className="product-icon-wrap">
-                      <PackageIcon size={22} />
-                    </div>
-                    <div className="product-name">{item.name}</div>
-                    <div style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '6px' }}>
-                      <span className="product-price tabular-nums">₹{item.price}</span>
-                      <span
-                        style={{
-                          fontSize: '10px',
-                          fontWeight: 700,
-                          color: isOutOfStock ? 'var(--danger)' : item.stock <= 5 ? 'var(--warning)' : 'var(--text-dim)'
-                        }}
-                      >
-                        {isOutOfStock ? 'Out' : `${item.stock} left`}
-                      </span>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+            <>
+              {frequentItems.length > 0 && (
+                <>
+                  <h3 className="pos-section-title">Frequent</h3>
+                  <div className="pos-grid">{frequentItems.map(renderTile)}</div>
+                  <h3 className="pos-section-title">All products</h3>
+                </>
+              )}
+              <div className="pos-grid">{filteredItems.map(renderTile)}</div>
+            </>
           )}
         </section>
 
@@ -706,10 +756,10 @@ export default function QuickSale() {
                 <CheckCircle2Icon size={24} />
               </div>
               <h3 style={{ fontSize: '18px', fontWeight: 800, margin: 0 }}>
-                Bill Printed Successfully!
+                {lastBill.isDigitalOnly ? 'Bill Saved' : 'Bill Printed Successfully!'}
               </h3>
               <p style={{ fontSize: '12.5px', color: 'var(--text-secondary)', margin: '4px 0 0 0' }}>
-                Print an optional food pickup token for the counter?
+                {lastBill.isDigitalOnly ? 'Digital slip only, nothing was printed.' : 'Print an optional food pickup token for the counter?'}
               </p>
             </div>
 
